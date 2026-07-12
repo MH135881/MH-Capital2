@@ -1,0 +1,1064 @@
+import React, { useState, useEffect, useMemo } from "react";
+import {
+  LayoutDashboard,
+  ClipboardEdit,
+  Gauge,
+  Wallet,
+  BookOpen,
+  TrendingUp,
+  TrendingDown,
+  Minus,
+  Trash2,
+  Plus,
+  AlertTriangle,
+} from "lucide-react";
+
+const STORAGE_KEY = "mh-capital-state";
+
+const emptyState = {
+  market: [], // {id, date, egx30, sentiment}
+  stocks: [], // {id, date, symbol, close, volume, rsi, macd, trend, support, resistance}
+  portfolio: [], // {id, date, symbol, action, qty, price, commission, reason}
+  journal: [], // {id, date, symbol, note}
+};
+
+function uid() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
+function todayISO() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+// ---------- Scoring Engine ----------
+function computeScore(entry, historyForSymbol, marketSentiment) {
+  const reasons = [];
+  let raw = 0;
+
+  // Trend (20)
+  if (entry.trend === "up") {
+    raw += 20;
+    reasons.push({ label: "الاتجاه صاعد", positive: true, pts: 20 });
+  } else if (entry.trend === "sideways") {
+    raw += 10;
+    reasons.push({ label: "الاتجاه عرضي", positive: null, pts: 10 });
+  } else {
+    reasons.push({ label: "الاتجاه هابط", positive: false, pts: 0 });
+  }
+
+  // Volume vs average of prior entries (15)
+  const priorVolumes = historyForSymbol
+    .filter((h) => h.date < entry.date)
+    .map((h) => h.volume)
+    .filter((v) => typeof v === "number" && v > 0);
+  const avgVol =
+    priorVolumes.length >= 3
+      ? priorVolumes.slice(-20).reduce((a, b) => a + b, 0) /
+        priorVolumes.slice(-20).length
+      : null;
+
+  if (avgVol) {
+    const ratio = entry.volume / avgVol;
+    if (ratio >= 1.5) {
+      raw += 15;
+      reasons.push({ label: "حجم التداول أعلى من المتوسط بوضوح", positive: true, pts: 15 });
+    } else if (ratio >= 1.0) {
+      raw += 10;
+      reasons.push({ label: "حجم التداول قريب من أو أعلى من المتوسط", positive: null, pts: 10 });
+    } else {
+      raw += 5;
+      reasons.push({ label: "حجم التداول أقل من المتوسط", positive: false, pts: 5 });
+    }
+  } else {
+    raw += 10;
+    reasons.push({ label: "بيانات حجم غير كافية للمقارنة (تم افتراض متوسط)", positive: null, pts: 10 });
+  }
+
+  // Support / Resistance position (15)
+  if (entry.support > 0 && entry.resistance > entry.support) {
+    const pos = (entry.close - entry.support) / (entry.resistance - entry.support);
+    if (pos <= 0.15) {
+      raw += 15;
+      reasons.push({ label: "السعر قريب من الدعم (فرصة ارتداد محتملة)", positive: true, pts: 15 });
+    } else if (pos >= 0.9 && entry.trend === "up") {
+      raw += 15;
+      reasons.push({ label: "اختراق محتمل للمقاومة مع اتجاه صاعد", positive: true, pts: 15 });
+    } else if (pos >= 0.9) {
+      raw += 3;
+      reasons.push({ label: "السعر قريب من المقاومة بدون تأكيد اتجاه (خطر رفض)", positive: false, pts: 3 });
+    } else {
+      raw += 8;
+      reasons.push({ label: "السعر في منتصف النطاق بين الدعم والمقاومة", positive: null, pts: 8 });
+    }
+  } else {
+    raw += 7;
+    reasons.push({ label: "لا توجد بيانات دعم/مقاومة كافية", positive: null, pts: 7 });
+  }
+
+  // RSI (10)
+  const rsi = entry.rsi;
+  if (rsi >= 45 && rsi <= 65) {
+    raw += 10;
+    reasons.push({ label: `RSI في منطقة متوازنة (${rsi})`, positive: true, pts: 10 });
+  } else if (rsi > 65 && rsi <= 75) {
+    raw += 6;
+    reasons.push({ label: `RSI مرتفع نسبيًا (${rsi})`, positive: null, pts: 6 });
+  } else if (rsi > 75) {
+    raw += 2;
+    reasons.push({ label: `RSI في تشبع شرائي (${rsi})`, positive: false, pts: 2 });
+  } else if (rsi >= 30) {
+    raw += 6;
+    reasons.push({ label: `RSI منخفض نسبيًا، احتمال ارتداد (${rsi})`, positive: null, pts: 6 });
+  } else {
+    raw += 3;
+    reasons.push({ label: `RSI في تشبع بيعي (${rsi})`, positive: false, pts: 3 });
+  }
+
+  // MACD (10)
+  if (entry.macd === "positive") {
+    raw += 10;
+    reasons.push({ label: "MACD إيجابي", positive: true, pts: 10 });
+  } else if (entry.macd === "neutral") {
+    raw += 5;
+    reasons.push({ label: "MACD محايد", positive: null, pts: 5 });
+  } else {
+    reasons.push({ label: "MACD سلبي", positive: false, pts: 0 });
+  }
+
+  // Market sentiment (5)
+  if (marketSentiment === "positive") {
+    raw += 5;
+    reasons.push({ label: "السوق العام إيجابي", positive: true, pts: 5 });
+  } else if (marketSentiment === "neutral") {
+    raw += 3;
+    reasons.push({ label: "السوق العام محايد", positive: null, pts: 3 });
+  } else if (marketSentiment === "negative") {
+    reasons.push({ label: "السوق العام سلبي", positive: false, pts: 0 });
+  }
+
+  const maxRaw = 75;
+  const score = Math.round((raw / maxRaw) * 100);
+
+  let decision = "بيع / تجنب";
+  let decisionColor = "#B84C3E";
+  if (score >= 80) {
+    decision = "شراء";
+    decisionColor = "#4C9A6A";
+  } else if (score >= 65) {
+    decision = "مراقبة إيجابية";
+    decisionColor = "#8FB84C";
+  } else if (score >= 45) {
+    decision = "احتفاظ";
+    decisionColor = "#C8A24C";
+  }
+
+  return { score, decision, decisionColor, reasons };
+}
+
+// ---------- Small UI helpers ----------
+function TrendIcon({ trend }) {
+  if (trend === "up") return <TrendingUp size={16} className="text-[#4C9A6A]" />;
+  if (trend === "down") return <TrendingDown size={16} className="text-[#B84C3E]" />;
+  return <Minus size={16} className="text-[#C8A24C]" />;
+}
+
+function ScoreBar({ reasons }) {
+  const total = reasons.reduce((a, r) => a + r.pts, 0) || 1;
+  return (
+    <div className="flex h-2 w-full overflow-hidden rounded-full bg-black/30">
+      {reasons.map((r, i) => (
+        <div
+          key={i}
+          title={r.label}
+          style={{
+            width: `${(r.pts / total) * 100}%`,
+            backgroundColor:
+              r.positive === true ? "#4C9A6A" : r.positive === false ? "#B84C3E" : "#C8A24C",
+          }}
+        />
+      ))}
+    </div>
+  );
+}
+
+function Field({ label, children }) {
+  return (
+    <label className="flex flex-col gap-1 text-sm">
+      <span className="text-[#B8AE9C]">{label}</span>
+      {children}
+    </label>
+  );
+}
+
+const inputCls =
+  "bg-[#0F2622] border border-[#2A4A42] rounded-md px-3 py-2 text-[#EDE6D8] placeholder-[#5C7169] focus:outline-none focus:ring-2 focus:ring-[#C8A24C] font-mono text-sm";
+const selectCls = inputCls;
+const btnPrimary =
+  "bg-[#C8A24C] text-[#0B1F1C] font-semibold px-4 py-2 rounded-md hover:bg-[#D8B562] transition-colors text-sm";
+const btnGhost =
+  "border border-[#2A4A42] text-[#EDE6D8] px-3 py-2 rounded-md hover:bg-[#12332C] transition-colors text-sm flex items-center gap-1";
+
+export default function MHCapital() {
+  const [state, setState] = useState(emptyState);
+  const [loaded, setLoaded] = useState(false);
+  const [tab, setTab] = useState("dashboard");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await window.storage.get(STORAGE_KEY, false);
+        if (res && res.value) {
+          setState(JSON.parse(res.value));
+        }
+      } catch (e) {
+        // no existing data yet
+      } finally {
+        setLoaded(true);
+      }
+    })();
+  }, []);
+
+  useEffect(() => {
+    if (!loaded) return;
+    (async () => {
+      try {
+        await window.storage.set(STORAGE_KEY, JSON.stringify(state), false);
+      } catch (e) {
+        setError("تعذر حفظ البيانات، حاول مرة أخرى.");
+      }
+    })();
+  }, [state, loaded]);
+
+  const latestMarket = state.market.length
+    ? [...state.market].sort((a, b) => (a.date < b.date ? 1 : -1))[0]
+    : null;
+
+  // Latest entry per symbol
+  const latestBySymbol = useMemo(() => {
+    const map = {};
+    for (const s of state.stocks) {
+      if (!map[s.symbol] || map[s.symbol].date < s.date) map[s.symbol] = s;
+    }
+    return map;
+  }, [state.stocks]);
+
+  const scored = useMemo(() => {
+    return Object.values(latestBySymbol)
+      .map((entry) => {
+        const history = state.stocks.filter((s) => s.symbol === entry.symbol);
+        const result = computeScore(entry, history, latestMarket?.sentiment);
+        return { ...entry, ...result };
+      })
+      .sort((a, b) => b.score - a.score);
+  }, [latestBySymbol, state.stocks, latestMarket]);
+
+  // Open positions & P/L
+  const positions = useMemo(() => {
+    const bySymbol = {};
+    for (const t of [...state.portfolio].sort((a, b) => (a.date > b.date ? 1 : -1))) {
+      if (!bySymbol[t.symbol]) bySymbol[t.symbol] = { qty: 0, cost: 0, trades: [] };
+      const p = bySymbol[t.symbol];
+      if (t.action === "buy") {
+        p.cost += t.qty * t.price + (t.commission || 0);
+        p.qty += t.qty;
+      } else {
+        const avgCost = p.qty > 0 ? p.cost / p.qty : 0;
+        p.qty -= t.qty;
+        p.cost -= avgCost * t.qty;
+      }
+      p.trades.push(t);
+    }
+    return Object.entries(bySymbol)
+      .filter(([, p]) => p.qty > 0.0001)
+      .map(([symbol, p]) => {
+        const avgCost = p.cost / p.qty;
+        const lastPrice = latestBySymbol[symbol]?.close ?? avgCost;
+        const marketValue = lastPrice * p.qty;
+        const pl = marketValue - p.qty * avgCost;
+        const plPct = avgCost > 0 ? (pl / (p.qty * avgCost)) * 100 : 0;
+        return { symbol, qty: p.qty, avgCost, lastPrice, pl, plPct };
+      });
+  }, [state.portfolio, latestBySymbol]);
+
+  const closedTrades = useMemo(() => {
+    // simple FIFO win/loss tracking per symbol
+    const bySymbol = {};
+    const results = [];
+    for (const t of [...state.portfolio].sort((a, b) => (a.date > b.date ? 1 : -1))) {
+      if (!bySymbol[t.symbol]) bySymbol[t.symbol] = [];
+      const lots = bySymbol[t.symbol];
+      if (t.action === "buy") {
+        lots.push({ qty: t.qty, price: t.price });
+      } else {
+        let remaining = t.qty;
+        let costBasis = 0;
+        while (remaining > 0 && lots.length) {
+          const lot = lots[0];
+          const take = Math.min(lot.qty, remaining);
+          costBasis += take * lot.price;
+          lot.qty -= take;
+          remaining -= take;
+          if (lot.qty <= 0.0001) lots.shift();
+        }
+        const proceeds = t.qty * t.price - (t.commission || 0);
+        results.push({
+          symbol: t.symbol,
+          date: t.date,
+          pl: proceeds - costBasis,
+          reason: t.reason,
+        });
+      }
+    }
+    return results;
+  }, [state.portfolio]);
+
+  const winRate = closedTrades.length
+    ? Math.round((closedTrades.filter((c) => c.pl > 0).length / closedTrades.length) * 100)
+    : null;
+
+  // ---------- mutation helpers ----------
+  const addMarket = (m) =>
+    setState((s) => ({ ...s, market: [...s.market, { id: uid(), ...m }] }));
+  const addStock = (st) =>
+    setState((s) => ({ ...s, stocks: [...s.stocks, { id: uid(), ...st }] }));
+  const addTrade = (t) =>
+    setState((s) => ({ ...s, portfolio: [...s.portfolio, { id: uid(), ...t }] }));
+  const addJournal = (j) =>
+    setState((s) => ({ ...s, journal: [...s.journal, { id: uid(), ...j }] }));
+  const removeItem = (key, id) =>
+    setState((s) => ({ ...s, [key]: s[key].filter((x) => x.id !== id) }));
+
+  return (
+    <div
+      dir="rtl"
+      lang="ar"
+      className="min-h-screen w-full"
+      style={{
+        background: "linear-gradient(180deg, #0B1F1C 0%, #0E2620 100%)",
+        color: "#EDE6D8",
+        fontFamily: "'IBM Plex Sans Arabic', 'Tajawal', sans-serif",
+      }}
+    >
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap');
+        .font-mono { font-family: 'JetBrains Mono', monospace; }
+      `}</style>
+
+      <header className="border-b border-[#1E3B34] px-5 py-4 flex items-center justify-between">
+        <div>
+          <h1 className="text-xl font-bold tracking-tight" style={{ color: "#D8B562" }}>
+            MH Capital
+          </h1>
+          <p className="text-xs text-[#7C9086] font-mono">كل قرار استثماري لازم يكون له سبب</p>
+        </div>
+        {latestMarket && (
+          <div className="text-left text-xs font-mono text-[#B8AE9C]">
+            <div>آخر تحديث سوق: {latestMarket.date}</div>
+            <div>
+              الحالة:{" "}
+              <span
+                className={
+                  latestMarket.sentiment === "positive"
+                    ? "text-[#4C9A6A]"
+                    : latestMarket.sentiment === "negative"
+                    ? "text-[#B84C3E]"
+                    : "text-[#C8A24C]"
+                }
+              >
+                {latestMarket.sentiment === "positive"
+                  ? "إيجابي"
+                  : latestMarket.sentiment === "negative"
+                  ? "سلبي"
+                  : "محايد"}
+              </span>
+            </div>
+          </div>
+        )}
+      </header>
+
+      <nav className="flex gap-1 px-5 pt-3 overflow-x-auto">
+        {[
+          { id: "dashboard", label: "لوحة التحكم", icon: LayoutDashboard },
+          { id: "entry", label: "إدخال البيانات", icon: ClipboardEdit },
+          { id: "decisions", label: "القرارات", icon: Gauge },
+          { id: "portfolio", label: "المحفظة", icon: Wallet },
+          { id: "journal", label: "السجل والدروس", icon: BookOpen },
+        ].map((t) => (
+          <button
+            key={t.id}
+            onClick={() => setTab(t.id)}
+            className={`flex items-center gap-2 px-4 py-2 rounded-t-md text-sm whitespace-nowrap transition-colors ${
+              tab === t.id
+                ? "bg-[#12332C] text-[#D8B562] border-b-2 border-[#D8B562]"
+                : "text-[#7C9086] hover:text-[#EDE6D8]"
+            }`}
+          >
+            <t.icon size={16} />
+            {t.label}
+          </button>
+        ))}
+      </nav>
+
+      <main className="p-5 max-w-5xl mx-auto">
+        {error && (
+          <div className="mb-4 flex items-center gap-2 bg-[#3A1E1E] border border-[#B84C3E] rounded-md px-3 py-2 text-sm">
+            <AlertTriangle size={16} className="text-[#B84C3E]" /> {error}
+          </div>
+        )}
+
+        {tab === "dashboard" && (
+          <Dashboard scored={scored} positions={positions} winRate={winRate} latestMarket={latestMarket} />
+        )}
+        {tab === "entry" && (
+          <EntryTab onAddMarket={addMarket} onAddStock={addStock} recentStocks={state.stocks} />
+        )}
+        {tab === "decisions" && <DecisionsTab scored={scored} />}
+        {tab === "portfolio" && (
+          <PortfolioTab
+            positions={positions}
+            portfolio={state.portfolio}
+            closedTrades={closedTrades}
+            winRate={winRate}
+            onAddTrade={addTrade}
+            onRemove={(id) => removeItem("portfolio", id)}
+            symbols={Object.keys(latestBySymbol)}
+          />
+        )}
+        {tab === "journal" && (
+          <JournalTab
+            journal={state.journal}
+            onAdd={addJournal}
+            onRemove={(id) => removeItem("journal", id)}
+            symbols={Object.keys(latestBySymbol)}
+          />
+        )}
+      </main>
+    </div>
+  );
+}
+
+function Card({ children, className = "" }) {
+  return (
+    <div className={`bg-[#0F2622] border border-[#1E3B34] rounded-lg p-4 ${className}`}>
+      {children}
+    </div>
+  );
+}
+
+function Dashboard({ scored, positions, winRate, latestMarket }) {
+  const top = scored.slice(0, 5);
+  const totalPL = positions.reduce((a, p) => a + p.pl, 0);
+  const needsReview = scored.filter((s) => s.score < 45 || (s.rsi && s.rsi > 75));
+
+  return (
+    <div className="space-y-5">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <Card>
+          <div className="text-xs text-[#7C9086] mb-1">إجمالي ربح/خسارة المراكز المفتوحة</div>
+          <div
+            className={`text-2xl font-mono font-bold ${
+              totalPL >= 0 ? "text-[#4C9A6A]" : "text-[#B84C3E]"
+            }`}
+          >
+            {totalPL.toFixed(2)}
+          </div>
+        </Card>
+        <Card>
+          <div className="text-xs text-[#7C9086] mb-1">نسبة نجاح الصفقات المغلقة</div>
+          <div className="text-2xl font-mono font-bold text-[#D8B562]">
+            {winRate === null ? "—" : `${winRate}%`}
+          </div>
+        </Card>
+        <Card>
+          <div className="text-xs text-[#7C9086] mb-1">عدد المراكز المفتوحة</div>
+          <div className="text-2xl font-mono font-bold">{positions.length}</div>
+        </Card>
+      </div>
+
+      <Card>
+        <h3 className="text-sm font-semibold mb-3 text-[#D8B562]">أفضل الفرص حسب آخر تقييم</h3>
+        {top.length === 0 ? (
+          <p className="text-sm text-[#7C9086]">لا توجد بيانات أسهم بعد. ابدأ من تبويب "إدخال البيانات".</p>
+        ) : (
+          <div className="space-y-3">
+            {top.map((s) => (
+              <div key={s.symbol} className="flex items-center gap-3">
+                <div className="w-16 font-mono font-bold">{s.symbol}</div>
+                <TrendIcon trend={s.trend} />
+                <div className="flex-1">
+                  <ScoreBar reasons={s.reasons} />
+                </div>
+                <div className="w-20 text-left font-mono font-bold" style={{ color: s.decisionColor }}>
+                  {s.score}
+                </div>
+                <div className="w-28 text-xs text-left" style={{ color: s.decisionColor }}>
+                  {s.decision}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      {needsReview.length > 0 && (
+        <Card>
+          <h3 className="text-sm font-semibold mb-2 text-[#B84C3E] flex items-center gap-2">
+            <AlertTriangle size={16} /> أسهم تحتاج مراجعة
+          </h3>
+          <ul className="text-sm space-y-1">
+            {needsReview.map((s) => (
+              <li key={s.symbol} className="text-[#B8AE9C]">
+                <span className="font-mono font-bold">{s.symbol}</span> —{" "}
+                {s.score < 45 ? "درجة منخفضة" : "RSI مرتفع (تشبع شرائي)"}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+function EntryTab({ onAddMarket, onAddStock, recentStocks }) {
+  const [marketForm, setMarketForm] = useState({
+    date: todayISO(),
+    egx30: "",
+    sentiment: "neutral",
+  });
+  const [stockForm, setStockForm] = useState({
+    date: todayISO(),
+    symbol: "",
+    close: "",
+    volume: "",
+    rsi: "",
+    macd: "neutral",
+    trend: "sideways",
+    support: "",
+    resistance: "",
+  });
+
+  const submitMarket = (e) => {
+    e.preventDefault();
+    onAddMarket({
+      date: marketForm.date,
+      egx30: marketForm.egx30 ? parseFloat(marketForm.egx30) : null,
+      sentiment: marketForm.sentiment,
+    });
+  };
+
+  const submitStock = (e) => {
+    e.preventDefault();
+    if (!stockForm.symbol || !stockForm.close) return;
+    onAddStock({
+      date: stockForm.date,
+      symbol: stockForm.symbol.trim().toUpperCase(),
+      close: parseFloat(stockForm.close),
+      volume: parseFloat(stockForm.volume) || 0,
+      rsi: parseFloat(stockForm.rsi) || 50,
+      macd: stockForm.macd,
+      trend: stockForm.trend,
+      support: parseFloat(stockForm.support) || 0,
+      resistance: parseFloat(stockForm.resistance) || 0,
+    });
+    setStockForm((f) => ({ ...f, symbol: "", close: "", volume: "", rsi: "", support: "", resistance: "" }));
+  };
+
+  return (
+    <div className="space-y-5">
+      <Card>
+        <h3 className="text-sm font-semibold mb-3 text-[#D8B562]">بيانات السوق العام (مرة واحدة يوميًا)</h3>
+        <form onSubmit={submitMarket} className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+          <Field label="التاريخ">
+            <input
+              type="date"
+              className={inputCls}
+              value={marketForm.date}
+              onChange={(e) => setMarketForm((f) => ({ ...f, date: e.target.value }))}
+            />
+          </Field>
+          <Field label="EGX30 (اختياري)">
+            <input
+              type="number"
+              step="any"
+              className={inputCls}
+              placeholder="مثلاً 24500"
+              value={marketForm.egx30}
+              onChange={(e) => setMarketForm((f) => ({ ...f, egx30: e.target.value }))}
+            />
+          </Field>
+          <Field label="حالة السوق">
+            <select
+              className={selectCls}
+              value={marketForm.sentiment}
+              onChange={(e) => setMarketForm((f) => ({ ...f, sentiment: e.target.value }))}
+            >
+              <option value="positive">إيجابي</option>
+              <option value="neutral">محايد</option>
+              <option value="negative">سلبي</option>
+            </select>
+          </Field>
+          <div className="col-span-full">
+            <button type="submit" className={btnPrimary}>
+              حفظ بيانات السوق
+            </button>
+          </div>
+        </form>
+      </Card>
+
+      <Card>
+        <h3 className="text-sm font-semibold mb-3 text-[#D8B562]">بيانات سهم</h3>
+        <form onSubmit={submitStock} className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <Field label="التاريخ">
+            <input
+              type="date"
+              className={inputCls}
+              value={stockForm.date}
+              onChange={(e) => setStockForm((f) => ({ ...f, date: e.target.value }))}
+            />
+          </Field>
+          <Field label="السهم">
+            <input
+              type="text"
+              className={inputCls}
+              placeholder="مثلاً MPCI"
+              value={stockForm.symbol}
+              onChange={(e) => setStockForm((f) => ({ ...f, symbol: e.target.value }))}
+            />
+          </Field>
+          <Field label="سعر الإغلاق">
+            <input
+              type="number"
+              step="any"
+              className={inputCls}
+              value={stockForm.close}
+              onChange={(e) => setStockForm((f) => ({ ...f, close: e.target.value }))}
+            />
+          </Field>
+          <Field label="حجم التداول">
+            <input
+              type="number"
+              step="any"
+              className={inputCls}
+              value={stockForm.volume}
+              onChange={(e) => setStockForm((f) => ({ ...f, volume: e.target.value }))}
+            />
+          </Field>
+          <Field label="RSI">
+            <input
+              type="number"
+              step="any"
+              className={inputCls}
+              placeholder="0-100"
+              value={stockForm.rsi}
+              onChange={(e) => setStockForm((f) => ({ ...f, rsi: e.target.value }))}
+            />
+          </Field>
+          <Field label="MACD">
+            <select
+              className={selectCls}
+              value={stockForm.macd}
+              onChange={(e) => setStockForm((f) => ({ ...f, macd: e.target.value }))}
+            >
+              <option value="positive">إيجابي</option>
+              <option value="neutral">محايد</option>
+              <option value="negative">سلبي</option>
+            </select>
+          </Field>
+          <Field label="الاتجاه">
+            <select
+              className={selectCls}
+              value={stockForm.trend}
+              onChange={(e) => setStockForm((f) => ({ ...f, trend: e.target.value }))}
+            >
+              <option value="up">صاعد</option>
+              <option value="sideways">عرضي</option>
+              <option value="down">هابط</option>
+            </select>
+          </Field>
+          <Field label="الدعم">
+            <input
+              type="number"
+              step="any"
+              className={inputCls}
+              value={stockForm.support}
+              onChange={(e) => setStockForm((f) => ({ ...f, support: e.target.value }))}
+            />
+          </Field>
+          <Field label="المقاومة">
+            <input
+              type="number"
+              step="any"
+              className={inputCls}
+              value={stockForm.resistance}
+              onChange={(e) => setStockForm((f) => ({ ...f, resistance: e.target.value }))}
+            />
+          </Field>
+          <div className="col-span-full">
+            <button type="submit" className={btnPrimary}>
+              حفظ بيانات السهم
+            </button>
+          </div>
+        </form>
+      </Card>
+
+      {recentStocks.length > 0 && (
+        <Card>
+          <h3 className="text-sm font-semibold mb-3 text-[#D8B562]">آخر الإدخالات</h3>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs font-mono">
+              <thead>
+                <tr className="text-[#7C9086] text-right">
+                  <th className="p-2">التاريخ</th>
+                  <th className="p-2">السهم</th>
+                  <th className="p-2">الإغلاق</th>
+                  <th className="p-2">الاتجاه</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...recentStocks]
+                  .sort((a, b) => (a.date < b.date ? 1 : -1))
+                  .slice(0, 8)
+                  .map((s) => (
+                    <tr key={s.id} className="border-t border-[#1E3B34]">
+                      <td className="p-2">{s.date}</td>
+                      <td className="p-2 font-bold">{s.symbol}</td>
+                      <td className="p-2">{s.close}</td>
+                      <td className="p-2">
+                        <TrendIcon trend={s.trend} />
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+function DecisionsTab({ scored }) {
+  const [open, setOpen] = useState(null);
+  if (scored.length === 0) {
+    return <Card><p className="text-sm text-[#7C9086]">لا توجد بيانات كافية بعد. أدخل بيانات سهم أولًا.</p></Card>;
+  }
+  return (
+    <div className="space-y-3">
+      {scored.map((s) => (
+        <Card key={s.symbol}>
+          <div
+            className="flex items-center gap-3 cursor-pointer"
+            onClick={() => setOpen(open === s.symbol ? null : s.symbol)}
+          >
+            <div className="w-16 font-mono font-bold">{s.symbol}</div>
+            <TrendIcon trend={s.trend} />
+            <div className="flex-1">
+              <ScoreBar reasons={s.reasons} />
+            </div>
+            <div className="w-16 text-left font-mono font-bold">{s.score}</div>
+            <div className="w-32 text-xs text-left" style={{ color: s.decisionColor }}>
+              {s.decision}
+            </div>
+          </div>
+          {open === s.symbol && (
+            <ul className="mt-3 pt-3 border-t border-[#1E3B34] space-y-1 text-sm">
+              {s.reasons.map((r, i) => (
+                <li key={i} className="flex items-center gap-2">
+                  <span
+                    className={
+                      r.positive === true
+                        ? "text-[#4C9A6A]"
+                        : r.positive === false
+                        ? "text-[#B84C3E]"
+                        : "text-[#C8A24C]"
+                    }
+                  >
+                    {r.positive === true ? "✔" : r.positive === false ? "✘" : "—"}
+                  </span>
+                  {r.label}
+                  <span className="mr-auto font-mono text-xs text-[#7C9086]">{r.pts} نقطة</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+      ))}
+    </div>
+  );
+}
+
+function PortfolioTab({ positions, closedTrades, winRate, onAddTrade, onRemove, portfolio, symbols }) {
+  const [form, setForm] = useState({
+    date: todayISO(),
+    symbol: "",
+    action: "buy",
+    qty: "",
+    price: "",
+    commission: "",
+    reason: "",
+  });
+
+  const submit = (e) => {
+    e.preventDefault();
+    if (!form.symbol || !form.qty || !form.price) return;
+    onAddTrade({
+      date: form.date,
+      symbol: form.symbol.trim().toUpperCase(),
+      action: form.action,
+      qty: parseFloat(form.qty),
+      price: parseFloat(form.price),
+      commission: parseFloat(form.commission) || 0,
+      reason: form.reason,
+    });
+    setForm((f) => ({ ...f, symbol: "", qty: "", price: "", commission: "", reason: "" }));
+  };
+
+  return (
+    <div className="space-y-5">
+      <Card>
+        <h3 className="text-sm font-semibold mb-3 text-[#D8B562]">تسجيل عملية شراء/بيع</h3>
+        <form onSubmit={submit} className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <Field label="التاريخ">
+            <input
+              type="date"
+              className={inputCls}
+              value={form.date}
+              onChange={(e) => setForm((f) => ({ ...f, date: e.target.value }))}
+            />
+          </Field>
+          <Field label="السهم">
+            <input
+              list="symbols"
+              className={inputCls}
+              value={form.symbol}
+              onChange={(e) => setForm((f) => ({ ...f, symbol: e.target.value }))}
+            />
+            <datalist id="symbols">
+              {symbols.map((s) => (
+                <option key={s} value={s} />
+              ))}
+            </datalist>
+          </Field>
+          <Field label="نوع العملية">
+            <select
+              className={selectCls}
+              value={form.action}
+              onChange={(e) => setForm((f) => ({ ...f, action: e.target.value }))}
+            >
+              <option value="buy">شراء</option>
+              <option value="sell">بيع</option>
+            </select>
+          </Field>
+          <Field label="الكمية">
+            <input
+              type="number"
+              step="any"
+              className={inputCls}
+              value={form.qty}
+              onChange={(e) => setForm((f) => ({ ...f, qty: e.target.value }))}
+            />
+          </Field>
+          <Field label="السعر">
+            <input
+              type="number"
+              step="any"
+              className={inputCls}
+              value={form.price}
+              onChange={(e) => setForm((f) => ({ ...f, price: e.target.value }))}
+            />
+          </Field>
+          <Field label="العمولة">
+            <input
+              type="number"
+              step="any"
+              className={inputCls}
+              value={form.commission}
+              onChange={(e) => setForm((f) => ({ ...f, commission: e.target.value }))}
+            />
+          </Field>
+          <Field label="سبب القرار">
+            <input
+              type="text"
+              className={inputCls}
+              placeholder="مثلاً: ارتداد من دعم"
+              value={form.reason}
+              onChange={(e) => setForm((f) => ({ ...f, reason: e.target.value }))}
+            />
+          </Field>
+          <div className="col-span-full">
+            <button type="submit" className={btnPrimary}>
+              حفظ العملية
+            </button>
+          </div>
+        </form>
+      </Card>
+
+      <Card>
+        <h3 className="text-sm font-semibold mb-3 text-[#D8B562]">المراكز المفتوحة</h3>
+        {positions.length === 0 ? (
+          <p className="text-sm text-[#7C9086]">لا توجد مراكز مفتوحة حاليًا.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs font-mono">
+              <thead>
+                <tr className="text-[#7C9086] text-right">
+                  <th className="p-2">السهم</th>
+                  <th className="p-2">الكمية</th>
+                  <th className="p-2">متوسط التكلفة</th>
+                  <th className="p-2">آخر سعر</th>
+                  <th className="p-2">الربح/الخسارة</th>
+                </tr>
+              </thead>
+              <tbody>
+                {positions.map((p) => (
+                  <tr key={p.symbol} className="border-t border-[#1E3B34]">
+                    <td className="p-2 font-bold">{p.symbol}</td>
+                    <td className="p-2">{p.qty}</td>
+                    <td className="p-2">{p.avgCost.toFixed(2)}</td>
+                    <td className="p-2">{p.lastPrice.toFixed(2)}</td>
+                    <td className={`p-2 ${p.pl >= 0 ? "text-[#4C9A6A]" : "text-[#B84C3E]"}`}>
+                      {p.pl.toFixed(2)} ({p.plPct.toFixed(1)}%)
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <Card>
+        <h3 className="text-sm font-semibold mb-3 text-[#D8B562]">
+          الصفقات المغلقة {winRate !== null && `— نسبة النجاح ${winRate}%`}
+        </h3>
+        {closedTrades.length === 0 ? (
+          <p className="text-sm text-[#7C9086]">لا توجد صفقات مغلقة بعد.</p>
+        ) : (
+          <ul className="text-sm space-y-1 font-mono">
+            {closedTrades.slice().reverse().map((c, i) => (
+              <li key={i} className={c.pl >= 0 ? "text-[#4C9A6A]" : "text-[#B84C3E]"}>
+                {c.date} — {c.symbol}: {c.pl.toFixed(2)} {c.reason ? `(${c.reason})` : ""}
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+
+      <Card>
+        <h3 className="text-sm font-semibold mb-3 text-[#D8B562]">سجل جميع العمليات</h3>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs font-mono">
+            <thead>
+              <tr className="text-[#7C9086] text-right">
+                <th className="p-2">التاريخ</th>
+                <th className="p-2">السهم</th>
+                <th className="p-2">النوع</th>
+                <th className="p-2">الكمية</th>
+                <th className="p-2">السعر</th>
+                <th className="p-2"></th>
+              </tr>
+            </thead>
+            <tbody>
+              {[...portfolio].sort((a, b) => (a.date < b.date ? 1 : -1)).map((t) => (
+                <tr key={t.id} className="border-t border-[#1E3B34]">
+                  <td className="p-2">{t.date}</td>
+                  <td className="p-2 font-bold">{t.symbol}</td>
+                  <td className="p-2">{t.action === "buy" ? "شراء" : "بيع"}</td>
+                  <td className="p-2">{t.qty}</td>
+                  <td className="p-2">{t.price}</td>
+                  <td className="p-2">
+                    <button onClick={() => onRemove(t.id)} className="text-[#B84C3E]">
+                      <Trash2 size={14} />
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function JournalTab({ journal, onAdd, onRemove, symbols }) {
+  const [form, setForm] = useState({ date: todayISO(), symbol: "", note: "" });
+
+  const submit = (e) => {
+    e.preventDefault();
+    if (!form.note) return;
+    onAdd({ date: form.date, symbol: form.symbol.trim().toUpperCase(), note: form.note });
+    setForm((f) => ({ ...f, note: "" }));
+  };
+
+  return (
+    <div className="space-y-5">
+      <Card>
+        <h3 className="text-sm font-semibold mb-3 text-[#D8B562]">إضافة درس أو ملاحظة</h3>
+        <form onSubmit={submit} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <Field label="التاريخ">
+            <input
+              type="date"
+              className={inputCls}
+              value={form.date}
+              onChange={(e) => setForm((f) => ({ ...f, date: e.target.value }))}
+            />
+          </Field>
+          <Field label="السهم (اختياري)">
+            <input
+              list="j-symbols"
+              className={inputCls}
+              value={form.symbol}
+              onChange={(e) => setForm((f) => ({ ...f, symbol: e.target.value }))}
+            />
+            <datalist id="j-symbols">
+              {symbols.map((s) => (
+                <option key={s} value={s} />
+              ))}
+            </datalist>
+          </Field>
+          <div className="sm:col-span-3">
+            <Field label="الملاحظة / الدرس المستفاد">
+              <textarea
+                className={inputCls + " min-h-[80px]"}
+                value={form.note}
+                onChange={(e) => setForm((f) => ({ ...f, note: e.target.value }))}
+              />
+            </Field>
+          </div>
+          <div className="sm:col-span-3">
+            <button type="submit" className={btnPrimary}>
+              <span className="inline-flex items-center gap-1">
+                <Plus size={14} /> حفظ
+              </span>
+            </button>
+          </div>
+        </form>
+      </Card>
+
+      <Card>
+        <h3 className="text-sm font-semibold mb-3 text-[#D8B562]">السجل</h3>
+        {journal.length === 0 ? (
+          <p className="text-sm text-[#7C9086]">لا توجد ملاحظات بعد.</p>
+        ) : (
+          <ul className="space-y-3">
+            {[...journal].sort((a, b) => (a.date < b.date ? 1 : -1)).map((j) => (
+              <li key={j.id} className="border-b border-[#1E3B34] pb-3 flex items-start gap-2">
+                <div className="flex-1">
+                  <div className="text-xs font-mono text-[#7C9086]">
+                    {j.date} {j.symbol && `— ${j.symbol}`}
+                  </div>
+                  <div className="text-sm mt-1">{j.note}</div>
+                </div>
+                <button onClick={() => onRemove(j.id)} className="text-[#B84C3E]">
+                  <Trash2 size={14} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+    </div>
+  );
+}
